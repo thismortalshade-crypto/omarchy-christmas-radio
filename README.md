@@ -14,7 +14,7 @@ A bar widget and holiday-themed radio player for the Omarchy shell, featuring a 
 
 ## Dependencies
 
-- `mpv` — audio decoding and playback via local IPC socket (fed validated audio bytes on stdin with `--ytdl=no`)
+- `mpv` — audio decoding and playback via local IPC socket (fed validated audio bytes on stdin with `--access-references=no`, `--autoload-files=no`, `--load-scripts=no`, `--ytdl=no`, and `--demuxer=lavf` restricted to `pipe,fd`)
 - `curl` — live HTTPS station search against `de1.api.radio-browser.info` (only queried when opening or typing in station search; curated stations work even without directory search)
 - `python3` — runs `stream_bridge.py` (stdlib-only public-IP stream validation, ICY metadata extraction, and single-socket lifecycle) and sends short JSON IPC commands to `mpv`
 

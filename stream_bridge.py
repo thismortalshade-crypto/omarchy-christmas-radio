@@ -4,8 +4,10 @@ Public-IP-enforced radio stream bridge for Omarchy Christmas Radio.
 
 Validates every stream URL and every HTTP redirect / playlist hop against
 globally routable IP addresses at connection time (preventing DNS rebinding
-and local-network SSRF), strips ICY metadata cleanly (emitting live song
-titles on stdout), pipes audio bytes into mpv (with network/ytdl disabled),
+and local-network SSRF), verifies the response is audio rather than a
+playlist/reference document, strips ICY metadata cleanly (emitting live song
+titles on stdout), pipes audio bytes into mpv with reference/network loading
+disabled (--access-references=no, --demuxer=lavf, protocol_whitelist=pipe,fd),
 and guarantees cleanup of the single IPC socket on exit.
 """
 
@@ -26,6 +28,41 @@ CONNECT_TIMEOUT = 8
 READ_TIMEOUT = 15
 USER_AGENT = "OmarchyChristmasRadio/1.0"
 CHUNK_SIZE = 8192
+
+PLAYLIST_MIME_TYPES = {
+    "audio/x-mpegurl",
+    "audio/mpegurl",
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/x-scpls",
+    "application/pls+xml",
+    "audio/x-ms-wax",
+    "video/x-ms-asf",
+    "application/x-winamp-playlist",
+}
+
+ALLOWED_AUDIO_EXACT = {
+    "application/ogg",
+    "application/octet-stream",
+    "",
+}
+
+DISALLOWED_MAGIC_PREFIXES = (
+    b"#extm3u",
+    b"# mpv edl",
+    b"[playlist]",
+    b"http://",
+    b"https://",
+    b"file://",
+    b"<!doctype",
+    b"<html",
+    b"<?xml",
+    b"<asx",
+    b"<smil",
+    b"<rss",
+    b"<playlist",
+    b"<xspf",
+)
 
 _mpv_proc = None
 _sock_path = ""
@@ -132,9 +169,29 @@ def validate_url(raw_url: str):
     return scheme, host, port, path
 
 
+def base_mime_type(content_type: str) -> str:
+    return (content_type or "").split(";", 1)[0].strip().lower()
+
+
+def is_allowed_audio_mime(mime: str) -> bool:
+    if mime in PLAYLIST_MIME_TYPES:
+        return False
+    if mime in ALLOWED_AUDIO_EXACT:
+        return True
+    return mime.startswith("audio/")
+
+
+def looks_like_playlist_or_markup(chunk: bytes) -> bool:
+    head = chunk.lstrip(b" \t\r\n\xef\xbb\xbf")[:64].lower()
+    for prefix in DISALLOWED_MAGIC_PREFIXES:
+        if head.startswith(prefix):
+            return True
+    return False
+
+
 def extract_playlist_url(content_type: str, path: str, body_bytes: bytes) -> str:
     text = body_bytes.decode("utf-8", errors="ignore")
-    ct = (content_type or "").lower()
+    ct = base_mime_type(content_type)
     low_path = path.lower().split("?", 1)[0]
     if "scpls" in ct or low_path.endswith(".pls"):
         for line in text.splitlines():
@@ -142,7 +199,7 @@ def extract_playlist_url(content_type: str, path: str, body_bytes: bytes) -> str
             if m:
                 return m.group(1)
     if "mpegurl" in ct or "m3u" in ct or low_path.endswith(".m3u") or low_path.endswith(".m3u8"):
-        if "#EXT-X-STREAM-INF" in text or "#EXTINF" in text and ".ts" in text:
+        if "#EXT-X-STREAM-INF" in text or ("#EXTINF" in text and ".ts" in text):
             raise ValueError("HLS playlists are not supported by direct bridge")
         for line in text.splitlines():
             line = line.strip()
@@ -159,7 +216,7 @@ def open_validated_stream(url: str):
         headers = {
             "Host": host if (port in (80, 443)) else f"{host}:{port}",
             "User-Agent": USER_AGENT,
-            "Accept": "*/*",
+            "Accept": "audio/*, application/ogg;q=0.9, */*;q=0.1",
             "Icy-MetaData": "1",
             "Connection": "close",
         }
@@ -179,22 +236,25 @@ def open_validated_stream(url: str):
             conn.close()
             raise ValueError(f"HTTP {status}")
 
-        content_type = (resp.getheader("Content-Type") or "").lower()
+        mime = base_mime_type(resp.getheader("Content-Type") or "")
         low_path = path.lower().split("?", 1)[0]
         is_playlist = (
-            "mpegurl" in content_type
-            or "scpls" in content_type
+            mime in PLAYLIST_MIME_TYPES
             or low_path.endswith(".pls")
             or low_path.endswith(".m3u")
         )
         if is_playlist:
             body = resp.read(MAX_PLAYLIST_BYTES)
             conn.close()
-            next_url = extract_playlist_url(content_type, path, body)
+            next_url = extract_playlist_url(mime, path, body)
             if not next_url:
                 raise ValueError("No playable URL in playlist")
             current_url = next_url
             continue
+
+        if not is_allowed_audio_mime(mime):
+            conn.close()
+            raise ValueError(f"Unsupported non-audio Content-Type: {mime}")
 
         return conn, resp
 
@@ -209,9 +269,41 @@ def parse_icy_title(meta_bytes: bytes) -> str:
     return sanitize_title(m.group(1))
 
 
+def build_mpv_command(sock_path: str, volume: int, muted: str, ao_override: str = ""):
+    # Disable external references, playlists, autoloaded files, scripts, ytdl,
+    # and restrict libavformat protocols strictly to pipe/fd so mpv cannot make
+    # any outbound network or filesystem reference requests on its own.
+    cmd = [
+        "mpv",
+        "--no-video",
+        "--no-config",
+        "--ytdl=no",
+        "--access-references=no",
+        "--autoload-files=no",
+        "--load-scripts=no",
+        "--load-unsafe-playlists=no",
+        "--demuxer=lavf",
+        '--demuxer-lavf-o=protocol_whitelist="pipe,fd"',
+        "--really-quiet",
+        "--idle=no",
+        f"--volume={volume}",
+        f"--mute={muted}",
+        f"--input-ipc-server={sock_path}",
+    ]
+    if ao_override:
+        cmd.append(f"--ao={ao_override}")
+    cmd.append("-")
+    return cmd
+
+
 def cleanup(*_args) -> None:
     global _mpv_proc
     if _mpv_proc is not None:
+        if _mpv_proc.stdin is not None:
+            try:
+                _mpv_proc.stdin.close()
+            except Exception:
+                pass
         try:
             _mpv_proc.terminate()
             _mpv_proc.wait(timeout=2)
@@ -270,21 +362,16 @@ def main() -> int:
         except ValueError:
             meta_int = 0
 
-        mpv_cmd = [
-            "mpv",
-            "--no-video",
-            "--no-config",
-            "--ytdl=no",
-            "--really-quiet",
-            "--idle=no",
-            f"--volume={volume}",
-            f"--mute={muted}",
-            f"--input-ipc-server={_sock_path}",
-        ]
-        if ao_override:
-            mpv_cmd.append(f"--ao={ao_override}")
-        mpv_cmd.append("-")
+        # Sniff initial bytes before launching mpv so unrecognized playlist/markup
+        # payloads served with a misleading audio Content-Type are rejected upfront.
+        first_read_len = min(CHUNK_SIZE, meta_int) if meta_int > 0 else CHUNK_SIZE
+        first_chunk = resp.read(first_read_len)
+        if not first_chunk:
+            return 1
+        if looks_like_playlist_or_markup(first_chunk):
+            raise ValueError("Rejected playlist or markup payload")
 
+        mpv_cmd = build_mpv_command(_sock_path, volume, muted, ao_override)
         _mpv_proc = subprocess.Popen(
             mpv_cmd,
             stdin=subprocess.PIPE,
@@ -296,21 +383,24 @@ def main() -> int:
         announced_playing = False
         bytes_until_meta = meta_int
 
+        chunk = first_chunk
         while True:
             if _mpv_proc.poll() is not None:
-                # mpv exited (e.g. clean quit via IPC)
                 return _mpv_proc.returncode
 
-            if meta_int > 0:
-                to_read = min(CHUNK_SIZE, bytes_until_meta)
+            if chunk is None:
+                to_read = min(CHUNK_SIZE, bytes_until_meta) if meta_int > 0 else CHUNK_SIZE
                 chunk = resp.read(to_read)
                 if not chunk:
                     return 1
-                _mpv_proc.stdin.write(chunk)
-                _mpv_proc.stdin.flush()
-                if not announced_playing:
-                    announced_playing = True
-                    emit("STATUS:PLAYING")
+
+            _mpv_proc.stdin.write(chunk)
+            _mpv_proc.stdin.flush()
+            if not announced_playing:
+                announced_playing = True
+                emit("STATUS:PLAYING")
+
+            if meta_int > 0:
                 bytes_until_meta -= len(chunk)
                 if bytes_until_meta == 0:
                     len_byte = resp.read(1)
@@ -329,15 +419,8 @@ def main() -> int:
                             last_title = title
                             emit("TITLE:" + title)
                     bytes_until_meta = meta_int
-            else:
-                chunk = resp.read(CHUNK_SIZE)
-                if not chunk:
-                    return 1
-                _mpv_proc.stdin.write(chunk)
-                _mpv_proc.stdin.flush()
-                if not announced_playing:
-                    announced_playing = True
-                    emit("STATUS:PLAYING")
+
+            chunk = None
     except BrokenPipeError:
         if _mpv_proc is not None and _mpv_proc.poll() == 0:
             return 0
