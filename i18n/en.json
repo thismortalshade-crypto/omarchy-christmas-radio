@@ -10,6 +10,7 @@
   "statusPlaying": "Live",
   "statusPaused": "Paused",
   "statusConnecting": "Connecting...",
+  "statusRetrying": "Reconnecting (%1/%2)...",
   "statusReady": "Ready",
   "statusError": "Stream unavailable",
   "chooseStationHint": "Click the wreath to browse stations",

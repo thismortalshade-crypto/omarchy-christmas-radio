@@ -153,7 +153,22 @@ function isSafeStreamUrl(raw) {
   var url = raw.trim()
   if (url.length < 10 || url.length > MAX_URL_LEN) return false
   if (!/^https?:\/\/[^\s"'<>\\`]+$/i.test(url)) return false
-  if (/^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(url)) return false
+
+  // Extract authority without path/query/fragment
+  var m = url.match(/^https?:\/\/([^/?#]+)/i)
+  if (!m) return false
+  var authority = m[1]
+  // Reject embedded credentials
+  if (authority.indexOf("@") >= 0) return false
+
+  var host = (authority.charAt(0) === "["
+    ? authority.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1")
+    : authority.replace(/:\d+$/, "")).toLowerCase()
+  if (!host || host === "localhost" || /\.local$|\.internal$|\.localhost$/.test(host)) return false
+  // Quick static guard for obvious private/loopback/link-local literal IPs;
+  // full DNS + redirect public-IP enforcement happens at connection time in stream_bridge.py.
+  if (/^(0\.|10\.|127\.|169\.254\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return false
+  if (/^(::1|::|fe80:|fc|fd|::ffff:)/.test(host)) return false
   return true
 }
 
@@ -176,8 +191,11 @@ function parseRadioBrowserJson(rawText) {
   for (var i = 0; i < list.length && out.length < MAX_REMOTE_STATIONS; i++) {
     var item = list[i]
     if (!item || typeof item !== "object") continue
+    if (Number(item.hls) === 1) continue
+
     var streamUrl = sanitizeText(item.url_resolved || item.url || "", MAX_URL_LEN)
     if (!isSafeStreamUrl(streamUrl)) continue
+    if (/\.m3u8(\?|$)/i.test(streamUrl)) continue
 
     var key = normalizeUrlKey(streamUrl)
     if (seen[key]) continue
@@ -270,20 +288,4 @@ function formatStreamMeta(station) {
   if (station.codec) parts.push(station.codec)
   if (station.bitrate && station.bitrate > 0) parts.push(station.bitrate + "k")
   return parts.join(" · ")
-}
-
-function parseIpcPropertyData(rawLine) {
-  if (!rawLine || typeof rawLine !== "string") return ""
-  var lines = rawLine.split("\n")
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].trim()
-    if (line === "") continue
-    try {
-      var parsed = JSON.parse(line)
-      if (parsed && parsed.error === "success" && typeof parsed.data === "string") {
-        return sanitizeText(parsed.data, MAX_META_LEN)
-      }
-    } catch (e) {}
-  }
-  return ""
 }

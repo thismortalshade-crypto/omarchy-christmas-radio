@@ -34,6 +34,10 @@ Panel {
     const dir = Quickshell.env("XDG_RUNTIME_DIR")
     return dir && dir.length > 0 ? dir : (Quickshell.env("HOME") + "/.cache")
   }
+  readonly property string bridgeScriptPath: decodeURIComponent(Qt.resolvedUrl("stream_bridge.py").toString().replace(/^file:\/\//, ""))
+  // Single per-instance socket path reused across station switches & removed on exit.
+  readonly property string ipcSocket: runtimeDir + "/omarchy-xmas-radio-" + instanceToken + ".sock"
+  property string instanceToken: String(Date.now()) + "-" + String(Math.floor(Math.random() * 100000))
 
   // ---- Navigation & search state
   // "player" | "stations"
@@ -48,22 +52,24 @@ Panel {
 
   readonly property var visibleStations: Model.mergeStations(Model.CURATED_STATIONS, root.remoteStations, root.searchQuery)
 
-  // ---- Playback state
-  // "idle" | "connecting" | "playing" | "paused" | "error"
+  // ---- Playback & auto-retry state
+  // "idle" | "connecting" | "retrying" | "playing" | "paused" | "error"
   property string playbackStatus: "idle"
   property var currentStation: Model.CURATED_STATIONS[0]
+  property var pendingStation: null
+  property bool userStopping: false
   property string trackTitle: ""
+  property int retryAttempt: 0
+  readonly property int maxRetries: 3
   property real volume: {
     const saved = Number(setting("volume", 75))
     return isFinite(saved) && saved >= 0 && saved <= 100 ? Math.round(saved) : 75
   }
   property bool muted: false
-  property string ipcSocket: ""
-  property int playGeneration: 0
 
   readonly property bool isPlaying: playbackStatus === "playing"
   readonly property bool isPaused: playbackStatus === "paused"
-  readonly property bool isConnecting: playbackStatus === "connecting"
+  readonly property bool isConnecting: playbackStatus === "connecting" || playbackStatus === "retrying"
   readonly property bool isActive: isPlaying || isPaused || isConnecting
 
   readonly property string barTooltip: {
@@ -80,6 +86,11 @@ Panel {
     if (playbackStatus === "playing") return strings.t("statusPlaying")
     if (playbackStatus === "paused") return strings.t("statusPaused")
     if (playbackStatus === "connecting") return strings.t("statusConnecting")
+    if (playbackStatus === "retrying") {
+      return strings.t("statusRetrying")
+        .arg(Commons.I18n.formatNumber(root.retryAttempt))
+        .arg(Commons.I18n.formatNumber(root.maxRetries))
+    }
     if (playbackStatus === "error") return strings.t("statusError")
     return strings.t("statusReady")
   }
@@ -87,7 +98,7 @@ Panel {
   readonly property color statusColor: {
     if (playbackStatus === "playing") return holidayGreenBright
     if (playbackStatus === "paused") return holidayGold
-    if (playbackStatus === "connecting") return holidayGold
+    if (playbackStatus === "connecting" || playbackStatus === "retrying") return holidayGold
     if (playbackStatus === "error") return holidayRedBright
     return popupDim
   }
@@ -133,61 +144,104 @@ Panel {
     radioSearchProc.running = true
   }
 
-  // ---- Playback engine (mpv + owner-only Unix socket IPC)
+  // ---- Playback engine (public-IP-enforced stream_bridge.py + mpv IPC)
+  function launchBridge(station) {
+    if (!station || !Model.isSafeStreamUrl(station.url)) {
+      playbackStatus = "error"
+      return
+    }
+    userStopping = false
+    mpvProc.command = [
+      "python3",
+      root.bridgeScriptPath,
+      station.url,
+      root.ipcSocket,
+      String(Math.round(root.volume)),
+      root.muted ? "yes" : "no"
+    ]
+    mpvProc.running = true
+  }
+
   function playStation(station) {
     if (!station || !Model.isSafeStreamUrl(station.url)) {
       playbackStatus = "error"
       return
     }
+    retryTimer.stop()
+    retryAttempt = 0
     currentStation = station
     trackTitle = ""
     playbackStatus = "connecting"
-    playGeneration++
 
-    stopMpvProcess(false)
-    ipcSocket = runtimeDir + "/omarchy-xmas-radio-" + Date.now() + "-" + Math.floor(Math.random() * 100000) + ".sock"
-
-    mpvProc.command = [
-      "mpv",
-      "--no-video",
-      "--no-config",
-      "--really-quiet",
-      "--idle=no",
-      "--user-agent=mpv/0.39",
-      "--volume=" + Math.round(root.volume),
-      "--mute=" + (root.muted ? "yes" : "no"),
-      "--input-ipc-server=" + root.ipcSocket,
-      "--",
-      station.url
-    ]
-    mpvProc.running = true
-    connectGraceTimer.restart()
+    if (mpvProc.running) {
+      // Queue cleanly until the previous bridge exits so stale exit events never clobber state.
+      pendingStation = station
+      userStopping = true
+      mpvProc.running = false
+    } else {
+      pendingStation = null
+      launchBridge(station)
+    }
   }
 
-  function stopMpvProcess(resetStatus) {
-    connectGraceTimer.stop()
+  function stopPlayback() {
+    retryTimer.stop()
+    retryAttempt = 0
+    pendingStation = null
+    userStopping = true
+    playbackStatus = "idle"
+    trackTitle = ""
     if (mpvProc.running) {
-      sendIpcCommand(["quit"], false)
       mpvProc.running = false
+    } else {
+      cleanupProc.running = true
     }
-    if (resetStatus) {
-      playbackStatus = "idle"
-      trackTitle = ""
+  }
+
+  function handleBridgeLine(rawLine) {
+    const line = String(rawLine || "").trim()
+    if (line === "") return
+    if (userStopping || pendingStation !== null) return
+
+    if (line === "STATUS:PLAYING") {
+      retryAttempt = 0
+      if (playbackStatus !== "paused") playbackStatus = "playing"
+    } else if (line.indexOf("TITLE:") === 0) {
+      const title = Model.sanitizeText(line.slice(6), 96)
+      if (title !== "") {
+        trackTitle = title
+        retryAttempt = 0
+        if (playbackStatus !== "paused") playbackStatus = "playing"
+      }
     }
   }
 
   function togglePlayPause() {
     if (isPlaying) {
-      sendIpcCommand(["set_property", "pause", true], false)
+      sendIpcCommand(["set_property", "pause", true])
       playbackStatus = "paused"
     } else if (isPaused) {
-      sendIpcCommand(["set_property", "pause", false], false)
-      playbackStatus = "playing"
-      queryMetadata()
+      if (mpvProc.running) {
+        sendIpcCommand(["set_property", "pause", false])
+        playbackStatus = "playing"
+      } else {
+        // Reconnect seamlessly if the remote stream timed out during a long pause.
+        playStation(currentStation || Model.CURATED_STATIONS[0])
+      }
     } else if (isConnecting) {
-      stopMpvProcess(true)
+      stopPlayback()
     } else {
       playStation(currentStation || Model.CURATED_STATIONS[0])
+    }
+  }
+
+  function activateStationRow(station) {
+    if (!station) return
+    const isSame = currentStation && currentStation.url === station.url
+    if (isSame && isActive) {
+      togglePlayPause()
+    } else {
+      playStation(station)
     }
   }
 
@@ -209,48 +263,60 @@ Panel {
     volume = clamped
     if (clamped > 0 && muted) {
       muted = false
-      if (isActive) sendIpcCommand(["set_property", "mute", false], false)
+      if (isActive) sendIpcCommand(["set_property", "mute", false])
     }
-    if (isActive) sendIpcCommand(["set_property", "volume", clamped], false)
+    if (isActive) sendIpcCommand(["set_property", "volume", clamped])
   }
 
   function toggleMute() {
     muted = !muted
-    if (isActive) sendIpcCommand(["set_property", "mute", muted], false)
+    if (isActive) sendIpcCommand(["set_property", "mute", muted])
   }
 
-  function sendIpcCommand(cmdArray, expectMeta) {
-    if (!ipcSocket || ipcSocket === "") return
+  function sendIpcCommand(cmdArray) {
+    if (!ipcSocket || !mpvProc.running) return
     const payload = JSON.stringify({ command: cmdArray })
-    const pyCode = "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.6); s.connect(sys.argv[1]); s.sendall((sys.argv[2]+'\\n').encode()); data=s.recv(4096); sys.stdout.write(data.decode('utf-8','ignore')); s.close()"
-    if (expectMeta) {
-      if (metaProc.running) return
-      metaProc.command = ["python3", "-c", pyCode, ipcSocket, payload]
-      metaProc.running = true
-    } else {
-      if (ipcProc.running) ipcProc.running = false
-      ipcProc.command = ["python3", "-c", pyCode, ipcSocket, payload]
-      ipcProc.running = true
-    }
-  }
-
-  function queryMetadata() {
-    if (!mpvProc.running || playbackStatus === "idle" || playbackStatus === "error") return
-    sendIpcCommand(["get_property", "metadata/by-key/icy-title"], true)
+    const pyCode = "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.6); s.connect(sys.argv[1]); s.sendall((sys.argv[2]+'\\n').encode()); s.recv(1024); s.close()"
+    if (ipcProc.running) ipcProc.running = false
+    ipcProc.command = ["python3", "-c", pyCode, ipcSocket, payload]
+    ipcProc.running = true
   }
 
   Component.onDestruction: {
-    stopMpvProcess(false)
-    if (ipcSocket !== "") cleanupProc.running = true
+    retryTimer.stop()
+    pendingStation = null
+    userStopping = true
+    if (mpvProc.running) mpvProc.running = false
+    cleanupProc.running = true
   }
 
   // ---- Background processes & on-demand timers (none run while idle!)
   Process {
     id: mpvProc
+    stdout: SplitParser {
+      onRead: function(line) { root.handleBridgeLine(line) }
+    }
     onExited: function(exitCode) {
-      if (!mpvProc.running && root.playbackStatus === "connecting") {
-        root.playbackStatus = exitCode === 0 ? "idle" : "error"
-      } else if (!mpvProc.running && (root.playbackStatus === "playing" || root.playbackStatus === "paused")) {
+      if (root.pendingStation !== null) {
+        const next = root.pendingStation
+        root.pendingStation = null
+        root.launchBridge(next)
+        return
+      }
+      if (root.userStopping) {
+        root.userStopping = false
+        return
+      }
+      if (root.playbackStatus === "paused" || root.playbackStatus === "idle") {
+        return
+      }
+      // Unexpected drop while playing or connecting: auto-retry up to maxRetries times.
+      if (root.currentStation && root.retryAttempt < root.maxRetries) {
+        root.retryAttempt += 1
+        root.playbackStatus = "retrying"
+        retryTimer.interval = root.retryAttempt * 2000
+        retryTimer.restart()
+      } else {
         root.playbackStatus = exitCode === 0 ? "idle" : "error"
         root.trackTitle = ""
       }
@@ -258,19 +324,6 @@ Panel {
   }
 
   Process { id: ipcProc }
-
-  Process {
-    id: metaProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        const title = Model.parseIpcPropertyData(text)
-        if (title !== "") {
-          root.trackTitle = title
-          if (root.playbackStatus === "connecting") root.playbackStatus = "playing"
-        }
-      }
-    }
-  }
 
   Process {
     id: cleanupProc
@@ -301,23 +354,13 @@ Panel {
   }
 
   Timer {
-    id: connectGraceTimer
-    interval: 1400
+    id: retryTimer
     repeat: false
     onTriggered: {
-      if (mpvProc.running && root.playbackStatus === "connecting") {
-        root.playbackStatus = "playing"
-        root.queryMetadata()
+      if (root.playbackStatus === "retrying" && root.currentStation && !root.userStopping) {
+        root.launchBridge(root.currentStation)
       }
     }
-  }
-
-  // Only polls live song metadata while actively playing and the panel is open.
-  Timer {
-    interval: 5000
-    repeat: true
-    running: root.isPlaying && root.opened
-    onTriggered: root.queryMetadata()
   }
 
   Timer {
@@ -330,7 +373,6 @@ Panel {
   }
 
   onOpenedChanged: {
-    if (opened && isPlaying) queryMetadata()
     if (!opened && viewMode === "stations") viewMode = "player"
   }
 
@@ -582,7 +624,7 @@ Panel {
             glyph: "󰓛"
             tooltip: strings.t("stop")
             enabled: root.isActive
-            onClicked: root.stopMpvProcess(true)
+            onClicked: root.stopPlayback()
           }
 
           HolidayIconBtn {
@@ -712,13 +754,13 @@ Panel {
           Keys.onReturnPressed: {
             if (root.visibleStations.length > 0) {
               const idx = Math.max(0, Math.min(root.selectedStationIndex, root.visibleStations.length - 1))
-              root.playStation(root.visibleStations[idx])
+              root.activateStationRow(root.visibleStations[idx])
             }
           }
           Keys.onEnterPressed: {
             if (root.visibleStations.length > 0) {
               const idx = Math.max(0, Math.min(root.selectedStationIndex, root.visibleStations.length - 1))
-              root.playStation(root.visibleStations[idx])
+              root.activateStationRow(root.visibleStations[idx])
             }
           }
 
@@ -776,7 +818,9 @@ Panel {
             required property int index
 
             readonly property bool isCurrent: root.currentStation && root.currentStation.url === modelData.url
-            readonly property bool isRowActive: isCurrent && (root.isPlaying || root.isConnecting)
+            readonly property bool isRowPlaying: isCurrent && root.isPlaying
+            readonly property bool isRowConnecting: isCurrent && root.isConnecting
+            readonly property bool isRowActive: isRowPlaying || isRowConnecting
             readonly property bool isHighlighted: rowHover.containsMouse || index === root.selectedStationIndex
 
             width: stationList.width
@@ -800,8 +844,12 @@ Panel {
 
               PlainText {
                 anchors.verticalCenter: parent.verticalCenter
-                text: rowCard.isRowActive ? "󰐊" : (rowCard.modelData.curated ? "★" : "󰝚")
-                color: rowCard.isRowActive ? root.holidayGreenBright : (rowCard.modelData.curated ? root.holidayGold : root.popupDim)
+                text: rowCard.isRowPlaying
+                  ? "󰏤"
+                  : (rowCard.isRowConnecting ? "󰑓" : (rowCard.modelData.curated ? "★" : "󰝚"))
+                color: rowCard.isRowPlaying
+                  ? root.holidayGreenBright
+                  : (rowCard.isRowConnecting ? root.holidayGold : (rowCard.modelData.curated ? root.holidayGold : root.popupDim))
                 font.pixelSize: Style.font.body
               }
 
@@ -842,9 +890,9 @@ Panel {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onEntered: root.selectedStationIndex = rowCard.index
-              onClicked: root.playStation(rowCard.modelData)
+              onClicked: root.activateStationRow(rowCard.modelData)
               onDoubleClicked: {
-                root.playStation(rowCard.modelData)
+                if (!rowCard.isRowActive) root.playStation(rowCard.modelData)
                 root.openPlayer()
               }
             }
@@ -899,7 +947,7 @@ Panel {
 
             PanelActionButton {
               anchors.verticalCenter: parent.verticalCenter
-              iconText: root.isPlaying ? "󰏤" : "󰐊"
+              iconText: root.isPlaying ? "󰏤" : (root.isConnecting ? "󰑓" : "󰐊")
               fontSize: Style.font.bodySmall
               tooltipText: root.isPlaying ? strings.t("pause") : strings.t("play")
               foreground: root.holidayGold
