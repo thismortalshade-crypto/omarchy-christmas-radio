@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.thismortalshade-crypto.christmas-radio",
+  "name": "Christmas Radio",
+  "version": "1.0.0",
+  "author": "Mark Dorgan",
+  "license": "MIT",
+  "description": "A Santa hat bar icon and holiday-themed radio player with a clickable colorized wreath and curated + live-searchable Christmas streams.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Christmas Radio",
+    "description": "Holiday radio player with a Santa hat bar icon, colorized wreath, and searchable Christmas streams.",
+    "category": "Fun",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
